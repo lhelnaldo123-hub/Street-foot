@@ -1,0 +1,94 @@
+name: Build Street Kick
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Godot
+        shell: bash
+        run: |
+          if [ "$HOME" != "/root" ]; then
+            mkdir -v -p ~/.local/share/godot/export_templates/ ~/.config/
+            mv /root/.config/godot ~/.config/godot
+            mv /root/.local/share/godot/export_templates/${GODOT_VERSION}.stable ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          fi
+
+      - name: Import project
+        shell: bash
+        run: godot --headless --path . --import || true
+
+      - name: Smoke test (plays a short match headless)
+        shell: bash
+        run: |
+          godot --headless --path . --quit-after 700 -- --selftest 2>&1 | tee smoke.log
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" smoke.log; then
+            echo "Script errors found - see log above"
+            exit 1
+          fi
+
+      - name: Export Android APK
+        shell: bash
+        run: |
+          mkdir -p build/android
+          godot --headless --path . --export-debug "Android" build/android/StreetKick.apk
+          ls -la build/android
+
+      - name: Export Windows
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p build/windows
+          godot --headless --path . --export-release "Windows Desktop" build/windows/StreetKick.exe
+
+      - name: Export Linux
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p build/linux
+          godot --headless --path . --export-release "Linux" build/linux/StreetKick.x86_64
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreetKick-android
+          path: build/android/StreetKick.apk
+
+      - name: Upload Windows
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: StreetKick-windows
+          path: build/windows
+
+      - name: Upload Linux
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: StreetKick-linux
+          path: build/linux
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/android/StreetKick.apk
+            build/windows/*
+            build/linux/*
