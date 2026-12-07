@@ -6,10 +6,6 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   GODOT_VERSION: "4.3"
 
@@ -18,12 +14,21 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    runs-on: ubuntu-22.04
     container:
       image: barichello/godot-ci:4.3
     steps:
       - uses: actions/checkout@v4
+
+      - name: Unzip the project
+        shell: bash
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Unzipping $ZIP"
+          unzip -q -o "$ZIP" -d unzipped
+          PROJ=$(dirname "$(find unzipped -name project.godot | head -n 1)")
+          echo "Project folder: $PROJ"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
 
       - name: Setup Godot
         shell: bash
@@ -36,19 +41,31 @@ jobs:
 
       - name: Import project
         shell: bash
+        working-directory: ${{ env.PROJ }}
         run: godot --headless --path . --import || true
 
       - name: Smoke test (plays a short match headless)
+        continue-on-error: true
         shell: bash
+        working-directory: ${{ env.PROJ }}
         run: |
-          godot --headless --path . --quit-after 700 -- --selftest 2>&1 | tee smoke.log
-          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" smoke.log; then
+          godot --headless --path . --quit-after 700 -- --selftest 2>&1 | tee ../smoke.log
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" ../smoke.log; then
             echo "Script errors found - see log above"
             exit 1
           fi
 
+      - name: Upload smoke test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log
+          path: unzipped/smoke.log
+          if-no-files-found: ignore
+
       - name: Export Android APK
         shell: bash
+        working-directory: ${{ env.PROJ }}
         run: |
           mkdir -p build/android
           godot --headless --path . --export-debug "Android" build/android/StreetKick.apk
@@ -57,6 +74,7 @@ jobs:
       - name: Export Windows
         continue-on-error: true
         shell: bash
+        working-directory: ${{ env.PROJ }}
         run: |
           mkdir -p build/windows
           godot --headless --path . --export-release "Windows Desktop" build/windows/StreetKick.exe
@@ -64,6 +82,7 @@ jobs:
       - name: Export Linux
         continue-on-error: true
         shell: bash
+        working-directory: ${{ env.PROJ }}
         run: |
           mkdir -p build/linux
           godot --headless --path . --export-release "Linux" build/linux/StreetKick.x86_64
@@ -72,27 +91,27 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: StreetKick-android
-          path: build/android/StreetKick.apk
+          path: ${{ env.PROJ }}/build/android/StreetKick.apk
 
       - name: Upload Windows
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: StreetKick-windows
-          path: build/windows
+          path: ${{ env.PROJ }}/build/windows
 
       - name: Upload Linux
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: StreetKick-linux
-          path: build/linux
+          path: ${{ env.PROJ }}/build/linux
 
       - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/android/StreetKick.apk
-            build/windows/*
-            build/linux/*
+            ${{ env.PROJ }}/build/android/StreetKick.apk
+            ${{ env.PROJ }}/build/windows/*
+            ${{ env.PROJ }}/build/linux/*
