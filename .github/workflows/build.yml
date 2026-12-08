@@ -1,117 +1,99 @@
-name: Build Street Kick
+name: Build Android APK
 
 on:
   push:
     branches: [main, master]
-    tags: ["v*"]
   workflow_dispatch:
-
-env:
-  GODOT_VERSION: "4.3"
-
-permissions:
-  contents: write
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
-    container:
-      image: barichello/godot-ci:4.3
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip the project
-        shell: bash
-        run: |
-          ZIP=$(ls *.zip | head -n 1)
-          echo "Unzipping $ZIP"
-          unzip -q -o "$ZIP" -d unzipped
-          PROJ=$(dirname "$(find unzipped -name project.godot | head -n 1)")
-          echo "Project folder: $PROJ"
-          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-      - name: Setup Godot
-        shell: bash
-        run: |
-          if [ "$HOME" != "/root" ]; then
-            mkdir -v -p ~/.local/share/godot/export_templates/ ~/.config/
-            mv /root/.config/godot ~/.config/godot
-            mv /root/.local/share/godot/export_templates/${GODOT_VERSION}.stable ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
-          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-      - name: Import project
-        shell: bash
-        working-directory: ${{ env.PROJ }}
-        run: godot --headless --path . --import || true
-
-      - name: Smoke test (plays a short match headless)
-        continue-on-error: true
-        shell: bash
-        working-directory: ${{ env.PROJ }}
+      - name: Unzip project
         run: |
-          godot --headless --path . --quit-after 700 -- --selftest 2>&1 | tee ../smoke.log
-          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" ../smoke.log; then
-            echo "Script errors found - see log above"
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "Put exactly ONE zip in the repo root. Found: ${#zips[@]}"
             exit 1
           fi
+          mkdir unzipped
+          unzip -q "${zips[0]}" -d unzipped
+          PKG=$(find unzipped -name package.json -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$PKG" ]; then
+            echo "No package.json found in the zip"
+            exit 1
+          fi
+          echo "APP_DIR=$(dirname "$PKG")" >> "$GITHUB_ENV"
 
-      - name: Upload smoke test log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-log
-          path: unzipped/smoke.log
-          if-no-files-found: ignore
-
-      - name: Export Android APK
-        shell: bash
-        working-directory: ${{ env.PROJ }}
+      - name: Install and build web game
+        working-directory: ${{ env.APP_DIR }}
         run: |
-          mkdir -p build/android
-          godot --headless --path . --export-debug "Android" build/android/StreetKick.apk
-          ls -la build/android
+          npm install
+          npm run build
 
-      - name: Export Windows
-        continue-on-error: true
-        shell: bash
-        working-directory: ${{ env.PROJ }}
+      - name: Add Android project
+        working-directory: ${{ env.APP_DIR }}
         run: |
-          mkdir -p build/windows
-          godot --headless --path . --export-release "Windows Desktop" build/windows/StreetKick.exe
+          rm -rf android
+          npx cap add android
 
-      - name: Export Linux
-        continue-on-error: true
-        shell: bash
-        working-directory: ${{ env.PROJ }}
+      - name: Landscape + fullscreen
+        working-directory: ${{ env.APP_DIR }}
         run: |
-          mkdir -p build/linux
-          godot --headless --path . --export-release "Linux" build/linux/StreetKick.x86_64
+          sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/java/com/aaron/streetfootball
+          cat > android/app/src/main/java/com/aaron/streetfootball/MainActivity.java <<'JAVA'
+          package com.aaron.streetfootball;
 
-      - name: Upload Android APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: StreetKick-android
-          path: ${{ env.PROJ }}/build/android/StreetKick.apk
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import com.getcapacitor.BridgeActivity;
 
-      - name: Upload Windows
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: StreetKick-windows
-          path: ${{ env.PROJ }}/build/windows
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              hideBars();
+            }
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (hasFocus) hideBars();
+            }
+            private void hideBars() {
+              getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            }
+          }
+          JAVA
 
-      - name: Upload Linux
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: StreetKick-linux
-          path: ${{ env.PROJ }}/build/linux
+      - name: Sync web build into Android
+        working-directory: ${{ env.APP_DIR }}
+        run: npx cap sync android
 
-      - name: Publish release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Build debug APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            ${{ env.PROJ }}/build/android/StreetKick.apk
-            ${{ env.PROJ }}/build/windows/*
-            ${{ env.PROJ }}/build/linux/*
+          name: street-football-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
