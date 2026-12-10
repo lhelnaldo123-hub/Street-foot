@@ -1,13 +1,24 @@
 name: Build Android APK
 
+# Put this file at .github/workflows/build.yml
+# Works two ways:
+#   1) Repo contains the project files directly  -> builds them
+#   2) Repo contains only street-football-*.zip   -> unzips it, then builds
+
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "Zip to unzip (leave empty to auto-detect a .zip in the repo root)"
+        required: false
+        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -20,36 +31,194 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # ------------------------------------------------------------------
+      # 1. Unzip (only if the project is not already unpacked in the repo)
+      # ------------------------------------------------------------------
+      - name: Locate project (unzip if needed)
+        id: locate
+        shell: bash
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_name }}
+        run: |
+          set -euo pipefail
+          DIR=""
+          if [ -f package.json ] && [ -f index.html ] && [ -z "${ZIP_INPUT}" ]; then
+            echo "Project files found in repo root, no unzip needed."
+            DIR="."
+          else
+            ZIP="${ZIP_INPUT}"
+            if [ -z "$ZIP" ]; then
+              mapfile -t ZIPS < <(find . -maxdepth 1 -type f -iname '*.zip' | sort)
+              if [ "${#ZIPS[@]}" -eq 0 ]; then
+                echo "::error::No package.json and no .zip in the repo root. Upload the project files or the zip."
+                exit 1
+              fi
+              if [ "${#ZIPS[@]}" -gt 1 ]; then
+                echo "::warning::Several zips found, using the newest-named one: ${ZIPS[-1]}"
+              fi
+              ZIP="${ZIPS[-1]}"
+            fi
+            [ -f "$ZIP" ] || { echo "::error::Zip not found: $ZIP"; exit 1; }
+            echo "Unzipping $ZIP"
+            unzip -tq "$ZIP" || { echo "::error::$ZIP is corrupt or not a real zip (re-upload it, in the browser use 'Add file > Upload files')"; exit 1; }
+            rm -rf _unzipped && mkdir _unzipped
+            unzip -q "$ZIP" -d _unzipped
+            rm -rf _unzipped/__MACOSX
+            # project folder = the folder that holds package.json (root of zip or one folder down)
+            PKG=$(find _unzipped -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -n 1)
+            [ -n "$PKG" ] || { echo "::error::No package.json found inside $ZIP"; exit 1; }
+            DIR=$(dirname "$PKG")
+          fi
+          echo "Project directory: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          ls -la "$DIR"
+
+      # ------------------------------------------------------------------
+      # 2. Pre-flight: things that break a git upload or the build
+      # ------------------------------------------------------------------
+      - name: Pre-flight checks (git-upload blockers)
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -uo pipefail
+          FAIL=0
+          err()  { echo "::error::$1"; FAIL=1; }
+          warn() { echo "::warning::$1"; }
+          EXCL=(-not -path './node_modules/*' -not -path './android/*' -not -path './dist/*' -not -path './.git/*')
+
+          echo "== Required files"
+          for f in package.json index.html vite.config.js capacitor.config.json public/icon.png; do
+            [ -e "$f" ] || err "Missing required file: $f"
+          done
+
+          echo "== Valid JSON"
+          for f in package.json capacitor.config.json; do
+            [ -f "$f" ] && { node -e "JSON.parse(require('fs').readFileSync('$f','utf8'))" 2>/dev/null || err "$f is not valid JSON"; }
+          done
+
+          echo "== File size (GitHub rejects >100 MB, warns >50 MB)"
+          while IFS= read -r f; do err "Over 100 MB, GitHub will reject the push: $f"; done < <(find . -type f -size +100M "${EXCL[@]}")
+          while IFS= read -r f; do warn "Over 50 MB (GitHub warns): $f"; done < <(find . -type f -size +50M -size -101M "${EXCL[@]}")
+          echo "Total size: $(du -sh . --exclude=node_modules --exclude=android --exclude=dist 2>/dev/null | cut -f1)"
+
+          echo "== Filenames that break on Windows/macOS/git clients"
+          while IFS= read -r f; do err "Bad filename (illegal character or trailing space/dot): $f"; done \
+            < <(find . -type f "${EXCL[@]}" | grep -E '[<>:"|?*\\]|[ .]$' || true)
+          while IFS= read -r f; do warn "Filename contains a space: $f"; done \
+            < <(find . -type f "${EXCL[@]}" | grep ' ' || true)
+          DUPES=$(find . -type f "${EXCL[@]}" | tr 'A-Z' 'a-z' | sort | uniq -d)
+          [ -z "$DUPES" ] || err "Filenames differing only by upper/lower case (breaks on Windows/macOS): $DUPES"
+
+          echo "== Junk that should not be committed"
+          [ -d node_modules ] && warn "node_modules folder present, it is in .gitignore, don't upload it"
+          find . \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name '__MACOSX' \) "${EXCL[@]}" | while read -r f; do warn "Junk file: $f"; done
+          [ -f .gitignore ] || warn "No .gitignore"
+          grep -qx 'node_modules' .gitignore 2>/dev/null || warn ".gitignore does not list node_modules"
+
+          echo "== Merge-conflict markers"
+          if grep -rInE '^(<<<<<<< |>>>>>>> )' --include='*.js' --include='*.mjs' --include='*.json' --include='*.css' --include='*.html' --include='*.yml' --exclude-dir=node_modules --exclude-dir=android --exclude-dir=dist . ; then
+            err "Merge conflict markers found (listed above)"
+          fi
+
+          echo "== Secrets / keys (GitHub push protection blocks these)"
+          if grep -rIEn '(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|sk-[A-Za-z0-9]{32,})' --exclude-dir=node_modules --exclude-dir=android --exclude-dir=dist --exclude-dir=.git . ; then
+            err "Possible secret/key committed (listed above), remove it"
+          fi
+          find . \( -name '*.jks' -o -name '*.keystore' -o -name '.env' -o -name '.env.*' \) "${EXCL[@]}" | while read -r f; do warn "Sensitive file in repo: $f"; done
+
+          echo "== JavaScript syntax (node --check)"
+          while IFS= read -r f; do
+            out=$(node --check "$f" 2>&1) || { err "Syntax error in $f"; echo "$out" | head -8; }
+          done < <(find src test -type f \( -name '*.js' -o -name '*.mjs' \) 2>/dev/null)
+
+          echo "== Imports resolve to real files / installed packages"
+          cat > /tmp/check-imports.mjs <<'NODE'
+          import fs from 'fs'; import path from 'path';
+          const bad = []; const deps = JSON.parse(fs.readFileSync('package.json','utf8'));
+          const known = new Set([...Object.keys(deps.dependencies||{}), ...Object.keys(deps.devDependencies||{})]);
+          const walk = d => fs.existsSync(d) ? fs.readdirSync(d,{withFileTypes:true}).flatMap(e => e.isDirectory() ? walk(path.join(d,e.name)) : /\.(m?js)$/.test(e.name) ? [path.join(d,e.name)] : []) : [];
+          for (const f of [...walk('src'), ...walk('test')]) {
+            const s = fs.readFileSync(f,'utf8');
+            for (const m of s.matchAll(/(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g)) {
+              const spec = m[1];
+              if (spec.startsWith('.')) {
+                const p = path.resolve(path.dirname(f), spec);
+                if (!fs.existsSync(p)) bad.push(`${f}: cannot find ${spec}`);
+              } else if (!spec.startsWith('node:') && !['fs','path','url','os','assert','child_process','util','crypto'].includes(spec)) {
+                const pkg = spec.startsWith('@') ? spec.split('/').slice(0,2).join('/') : spec.split('/')[0];
+                if (!known.has(pkg)) bad.push(`${f}: '${pkg}' is not in package.json`);
+              }
+            }
+          }
+          if (bad.length) { console.log(bad.join('\n')); process.exit(1); }
+          console.log('all imports OK');
+          NODE
+          node /tmp/check-imports.mjs || err "Broken imports (listed above)"
+
+          echo "== Referenced assets exist"
+          # "optional" assets are loaded inside try/catch in the game, so they only warn
+          grep -rhoE "assets/[A-Za-z0-9_./-]+\.[a-z0-9]+" src index.html 2>/dev/null | sort -u | while read -r a; do
+            [ -e "public/$a" ] || warn "Referenced but not in public/: $a (fine if the game treats it as optional)"
+          done
+          grep -oE '(src|href)="[^"#:]+"' index.html | sed -E 's/.*="(.*)"/\1/' | grep -vE '^/src/' | sort -u | while read -r a; do
+            [ -e "public/$a" ] || [ -e "$a" ] || err "index.html references missing file: $a"
+          done
+
+          echo
+          if [ "$FAIL" -ne 0 ]; then echo "Pre-flight FAILED, fix the errors above."; exit 1; fi
+          echo "Pre-flight passed."
+
+      # ------------------------------------------------------------------
+      # 3. Install, test, build the web game
+      # ------------------------------------------------------------------
+      - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Run game tests
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm test --if-present
+
+      - name: Build web game
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          npm run build
+          test -f dist/index.html || { echo "::error::Vite build produced no dist/index.html"; exit 1; }
+          echo "dist size: $(du -sh dist | cut -f1)"
+
+      # ------------------------------------------------------------------
+      # 4. Android project
+      # ------------------------------------------------------------------
       - name: Cache Gradle downloads
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/package.json') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Install and build web game
-        run: |
-          npm install
-          npm run build
-
       - name: Add Android project
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npx cap add android
 
       - name: App icon
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
+          IM=convert; command -v magick >/dev/null 2>&1 && IM=magick
           for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
             n=${d%%:*}; px=${d##*:}
             mkdir -p android/app/src/main/res/mipmap-$n
-            convert public/icon.png -resize ${px}x${px} android/app/src/main/res/mipmap-$n/ic_launcher.png
+            $IM public/icon.png -resize ${px}x${px} android/app/src/main/res/mipmap-$n/ic_launcher.png
             cp android/app/src/main/res/mipmap-$n/ic_launcher.png android/app/src/main/res/mipmap-$n/ic_launcher_round.png
             cp android/app/src/main/res/mipmap-$n/ic_launcher.png android/app/src/main/res/mipmap-$n/ic_launcher_foreground.png
           done
           rm -rf android/app/src/main/res/mipmap-anydpi-v26
 
       - name: Landscape + fullscreen
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
           mkdir -p android/app/src/main/java/com/aaron/streetfootball
@@ -83,10 +252,11 @@ jobs:
           JAVA
 
       - name: Sync web build into Android
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npx cap sync android
 
       - name: Build debug APK (with retries)
-        working-directory: android
+        working-directory: ${{ steps.locate.outputs.dir }}/android
         run: |
           chmod +x gradlew
           mkdir -p ~/.gradle
@@ -111,4 +281,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: street-football-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.locate.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
