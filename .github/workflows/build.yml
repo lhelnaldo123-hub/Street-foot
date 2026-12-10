@@ -207,6 +207,8 @@ jobs:
       - name: App icon
         working-directory: ${{ steps.locate.outputs.dir }}
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick
           IM=convert; command -v magick >/dev/null 2>&1 && IM=magick
           for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
             n=${d%%:*}; px=${d##*:}
