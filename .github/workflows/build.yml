@@ -20,37 +20,36 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Unzip project
-        run: |
-          shopt -s nullglob
-          zips=(*.zip)
-          if [ ${#zips[@]} -ne 1 ]; then
-            echo "Put exactly ONE zip in the repo root. Found: ${#zips[@]}"
-            exit 1
-          fi
-          mkdir unzipped
-          unzip -q "${zips[0]}" -d unzipped
-          PKG=$(find unzipped -name package.json -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | head -n 1)
-          if [ -z "$PKG" ]; then
-            echo "No package.json found in the zip"
-            exit 1
-          fi
-          echo "APP_DIR=$(dirname "$PKG")" >> "$GITHUB_ENV"
+      - name: Cache Gradle downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Install and build web game
-        working-directory: ${{ env.APP_DIR }}
         run: |
           npm install
           npm run build
 
       - name: Add Android project
-        working-directory: ${{ env.APP_DIR }}
+        run: npx cap add android
+
+      - name: App icon
         run: |
-          rm -rf android
-          npx cap add android
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            n=${d%%:*}; px=${d##*:}
+            mkdir -p android/app/src/main/res/mipmap-$n
+            convert public/icon.png -resize ${px}x${px} android/app/src/main/res/mipmap-$n/ic_launcher.png
+            cp android/app/src/main/res/mipmap-$n/ic_launcher.png android/app/src/main/res/mipmap-$n/ic_launcher_round.png
+            cp android/app/src/main/res/mipmap-$n/ic_launcher.png android/app/src/main/res/mipmap-$n/ic_launcher_foreground.png
+          done
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
 
       - name: Landscape + fullscreen
-        working-directory: ${{ env.APP_DIR }}
         run: |
           sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
           mkdir -p android/app/src/main/java/com/aaron/streetfootball
@@ -84,16 +83,32 @@ jobs:
           JAVA
 
       - name: Sync web build into Android
-        working-directory: ${{ env.APP_DIR }}
         run: npx cap sync android
 
-      - name: Build debug APK
-        working-directory: ${{ env.APP_DIR }}/android
+      - name: Build debug APK (with retries)
+        working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'PROPS'
+          org.gradle.internal.http.connectionTimeout=120000
+          org.gradle.internal.http.socketTimeout=120000
+          org.gradle.internal.repository.max.retries=8
+          org.gradle.internal.repository.initial.backoff=2000
+          PROPS
+          for i in 1 2 3 4 5; do
+            echo "=== Build attempt $i ==="
+            if ./gradlew assembleDebug --no-daemon --console=plain; then
+              echo "Build OK"
+              exit 0
+            fi
+            echo "Attempt $i failed, waiting before retry..."
+            sleep $((i * 30))
+          done
+          echo "All attempts failed"
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
           name: street-football-apk
-          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
